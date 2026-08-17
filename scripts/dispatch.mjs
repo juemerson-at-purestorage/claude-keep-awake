@@ -38,6 +38,9 @@ import {
   parseInhibitList,
   isIdleBlocked,
   parseProcStartTime,
+  parseHookInput,
+  shouldDeferRelease,
+  summarizeBackgroundTasks,
   LINUX_INHIBIT_WHO,
 } from './lib/core.mjs';
 import { runDispatch } from './lib/dispatch-core.mjs';
@@ -419,7 +422,8 @@ function main() {
     return;
   }
 
-  const sessionId = sessionIdFromHookInput(readStdin());
+  const raw = readStdin();
+  const sessionId = sessionIdFromHookInput(raw);
 
   // The holder's success handshake. Cleared before every launch so a file left behind by an
   // earlier holder can never be mistaken for this one confirming itself.
@@ -451,6 +455,18 @@ function main() {
     readyFile,
     verifyHolder: env === 'linux' ? verifyLinuxHolder : undefined,
   };
+
+  // `Stop` fires when the turn ends, which is not the same thing as the session being idle: a
+  // backgrounded shell or subagent keeps running past it. Hold the existing holder in that case
+  // and let a later Stop (or SessionEnd) release it.
+  if (action === 'unblock') {
+    const { defer, tasks } = shouldDeferRelease(parseHookInput(raw));
+    if (defer) {
+      deps.store.touch(sessionId);
+      deps.log(`keep-awake: holding through Stop -- ${tasks.length} background task(s) in flight: ${summarizeBackgroundTasks(tasks)}`);
+      return;
+    }
+  }
 
   runDispatch({ action, env, sessionId, options, deps });
 }

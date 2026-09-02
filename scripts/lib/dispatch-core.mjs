@@ -24,13 +24,13 @@ import {
 //                     an idle inhibition, or null when none of them is available
 //   darwin         -> null  (native backend not implemented yet; detected but no-op)
 export function planHolder({
-  env, sessionId, keepDisplay, maxHours, holderBody, interopAvailable,
+  env, sessionId, sessionTitle, keepDisplay, maxHours, holderBody, interopAvailable,
   resolveBin, desktop, hasSessionBus, holderScript, nodePath, readyFile,
 }) {
   if (env === 'linux') {
     const holder = resolveLinuxHolder({ resolveBin, desktop, keepDisplay, hasSessionBus, holderScript });
     if (!holder) return null;
-    const reason = buildLinuxReason({ sessionId, keepDisplay });
+    const reason = buildLinuxReason({ sessionId, sessionTitle, keepDisplay });
     const invocation = buildLinuxHolderInvocation({ inhibitor: holder, reason, maxHours, nodePath, readyFile });
     // A suspend-only holder depends on something behind org.freedesktop.PowerManagement.Inhibit
     // (or GNOME's session API). Carry the idle-scope invocation with it so block() can re-launch
@@ -46,7 +46,7 @@ export function planHolder({
   if (env === 'wsl' && !interopAvailable) return null;
   if (env !== 'win32' && env !== 'wsl') return null;
 
-  const reason = buildReason({ sessionId, keepDisplay });
+  const reason = buildReason({ sessionId, sessionTitle, keepDisplay });
   const prelude = buildHolderPrelude({ reason, keepDisplay, maxHours });
   const script = prelude + holderBody;
   return buildPowerShellHolderInvocation({ script });
@@ -93,9 +93,14 @@ function block({ env, sessionId, options, deps }) {
   }
 
   // 3) Pick a holder for this environment; null means there is nothing useful to run here.
+  //    The session name is resolved lazily, here and not earlier, because reading it means
+  //    touching the transcript file: every turn after the first takes the idempotent path above
+  //    and never gets this far, so the common case pays nothing for it.
+  const sessionTitle = typeof deps.readSessionTitle === 'function' ? deps.readSessionTitle() : '';
   let invocation = planHolder({
     env,
     sessionId,
+    sessionTitle,
     keepDisplay: options.keepDisplay,
     maxHours: options.maxHours,
     holderBody: deps.holderBody,
@@ -146,6 +151,9 @@ function block({ env, sessionId, options, deps }) {
   // Which inhibition this holder ended up holding ('system' or 'idle' on Linux). Recorded
   // because the fallback above can make it differ from what the current config would resolve.
   if (invocation.scope) record.scope = invocation.scope;
+  // Recorded so `/keep-awake-status` can name the session too, and so it stays the name the
+  // holder actually registered under even after the session is re-titled.
+  if (sessionTitle) record.title = sessionTitle;
   deps.store.write(sessionId, record);
   return { result: 'started', pid: launched.pid };
 }

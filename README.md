@@ -101,14 +101,14 @@ dispatcher re-launches on the idle inhibition. That direction is deliberate: an 
 where the narrow one was wanted only leaves the screen on, while holding nothing at all would
 let the machine sleep mid-turn.
 
-The inhibition carries a reason string, so your desktop can say which session is holding the
+The inhibition names the session, so your desktop can tell you *which window* is holding the
 machine awake rather than only that something is. On Plasma it appears in the battery applet's
-inhibition list:
+inhibition list, as `Claude Code` — `Working on Test something (c4b94408)`:
 
 ```
 $ qdbus --literal org.kde.Solid.PowerManagement /org/kde/Solid/PowerManagement/PolicyAgent \
     org.freedesktop.DBus.Properties.Get org.kde.Solid.PowerManagement.PolicyAgent ActiveInhibitions
-"sleep", "Claude Code", "Working on session c4b94408-3b66-4843-8d0f-a9ab78500c53", "block"
+"sleep", "Claude Code", "Working on Test something (c4b94408)", "block"
 ```
 
 That `sleep` is PowerDevil's own word for *this blocks sleep, not screen locking* — the proof
@@ -116,14 +116,20 @@ that the narrow scope is what actually landed. Two caveats worth knowing: PowerD
 [deliberately defers every inhibition by five seconds](https://invent.kde.org/plasma/powerdevil/-/blob/master/daemon/powerdevilpolicyagent.cpp)
 before enforcing and listing it, so a status check in the first moments of a turn shows nothing
 yet; and a suspend-only inhibition is not a logind one, so it never appears in `systemd-inhibit
---list` (that lists the `keep_display_on` holder, with the same reason in its `WHY`).
+--list` (that lists the `keep_display_on` holder, with the same name in its `WHY`).
 
 The holder also renames itself, so the process table answers the same question:
 
 ```
 $ pgrep -af 'Claude Code'
-2892955 Claude Code: Working on session c4b94408-3b66-4843-8d0f-a9ab78500c53
+2892955 Claude Code: Working on Test something (c4b94408)
 ```
+
+The name is the one `/status` shows, followed by a short session id in the style of a git short
+SHA. The full id stays on the lock file and in `/keep-awake-status`. The name comes from the
+transcript and Claude Code assigns it after the first exchange, so the opening turn of a new
+session shows `Working on session c4b94408` instead. Note that this string is readable by every
+user on the machine, and a session name is derived from what you typed.
 
 ### Robustness
 
@@ -221,10 +227,9 @@ node "<plugin-root>/scripts/dispatch.mjs" status
 
 It reports the detected environment, a `System sleep blocked : True/False` verdict (the
 Windows **host** state on WSL2; on Linux the live `--list` verdict, or PowerDevil's answer when
-the suspend-only holder is in use — which lags a launch by PowerDevil's five-second delay),
-whether the display is being kept on, and any active holders with their session id, platform,
-PID, liveness, and which of the two inhibitions each one holds. On Linux it also names the
-resolved backend. The decisive test is differential —
+the suspend-only holder is in use — which lags a launch by PowerDevil's five-second delay), whether the display is being kept on, and any active holders
+with their session name, session id, platform, PID, liveness, and which of the two inhibitions
+each one holds. On Linux it also names the resolved backend. The decisive test is differential —
 submit a prompt and you should see `True` while Claude works, returning to `False` after the
 turn ends.
 

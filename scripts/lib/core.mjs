@@ -82,18 +82,26 @@ export function parseProbeOutput(stdout) {
 
 // Build the human-readable status report. Pure: callers supply the detected env, the probed
 // power state, and the lock list (each annotated with liveness).
+//
+// state fields beyond `supported` are all optional, so each backend reports only what it can
+// actually observe: Windows/WSL2 have a display verdict, Linux has a backend name.
 export function formatStatusReport({ env, state, locks, now }) {
   const lines = [];
   lines.push(`Environment          : ${env}`);
 
   if (state && state.supported) {
+    if (state.backend) lines.push(`Backend              : ${state.backend}`);
     lines.push(`System sleep blocked : ${state.systemBlocked === null ? 'unknown' : state.systemBlocked ? 'True' : 'False'}`);
-    lines.push(`Display kept on      : ${state.displayOn === null ? 'unknown' : state.displayOn ? 'True' : 'False'}`);
+    if (state.displayOn !== undefined) {
+      lines.push(`Display kept on      : ${state.displayOn === null ? 'unknown' : state.displayOn ? 'True' : 'False'}`);
+    }
     if (env === 'wsl') {
       lines.push('(WSL2: the Windows HOST is kept awake via interop, not the Linux VM.)');
     }
+    for (const note of state.notes || []) lines.push(note);
   } else {
-    lines.push(`Platform '${env}' backend: not implemented in v1.2.0 -- keep-awake is a no-op here.`);
+    lines.push(`Platform '${env}' backend: not implemented -- keep-awake is a no-op here.`);
+    for (const note of (state && state.notes) || []) lines.push(note);
   }
 
   lines.push('Active keep-awake workers:');
@@ -102,7 +110,11 @@ export function formatStatusReport({ env, state, locks, now }) {
   } else {
     for (const l of locks) {
       const r = l.record || {};
-      lines.push(`  session ${l.sessionId}  platform ${r.platform ?? '?'}  pid ${r.pid ?? '?'}  alive ${l.alive ? 'True' : 'False'}  (started ${r.startedAt ?? '?'})`);
+      // Which inhibition this particular holder took. Two sessions can differ -- the option can
+      // change between them, and a narrow holder that could not take hold falls back to the idle
+      // one -- so it belongs on the worker line rather than only on the backend line above.
+      const scope = r.scope === 'system' ? ' (suspend-only)' : r.scope === 'idle' ? ' (idle)' : '';
+      lines.push(`  session ${l.sessionId}  platform ${r.platform ?? '?'}${scope}  pid ${r.pid ?? '?'}  alive ${l.alive ? 'True' : 'False'}  (started ${r.startedAt ?? '?'})`);
     }
   }
   return lines.join('\n');
@@ -260,6 +272,232 @@ export function buildVerifyAndKillCommand(pid, procStart) {
     `  if ($ticks -eq ${procStart}) { Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue }`,
     '}',
   ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Linux inhibitor construction (bare-metal Linux; NOT WSL2, which delegates to the host)
+// ---------------------------------------------------------------------------
+
+// The WHO field every Claude holder registers under. Constant (no session id) so `status` can
+// pick our rows out of `--list` by exact match; the session id travels in WHY instead.
+export const LINUX_INHIBIT_WHO = 'Claude Code';
+
+// The WHY field. Desktop UIs render an inhibition as "<WHO> is blocking screen locking.
+// (<WHY>)" -- Plasma's battery applet does exactly this -- so WHY reads as a continuation of
+// WHO rather than repeating it, the way vlc reports "Playing some media.".
+export function buildLinuxReason({ sessionId, keepDisplay }) {
+  return `Working on session ${sessionId}${keepDisplay ? ' [display]' : ''}`;
+}
+
+// ---------------------------------------------------------------------------
+// Two scopes, and why the default is the narrow one
+// ---------------------------------------------------------------------------
+//
+// "Keep the machine awake" is two different inhibitions on Linux, and a holder holds exactly
+// one of them:
+//
+//   scope 'system'  Block the desktop's *automatic suspend*, and nothing else
+//                   (org.freedesktop.PowerManagement.Inhibit and its GNOME equivalent). The
+//                   screen still dims, blanks and locks on its normal timer while Claude works.
+//   scope 'idle'    A logind *idle* inhibition -- the one a media player holds. There is a
+//                   single idle notion, so this necessarily suppresses the whole chain: dim,
+//                   blank, lock, and the idle-suspend along with them.
+//
+// 'system' is the default. The plugin exists to keep the machine running, not to keep the
+// screen lit, and a laptop grinding through a long turn should still lock itself when you walk
+// away from it. `keep_display_on` selects 'idle', which is the same thing that option means on
+// Windows (there it adds PowerRequestDisplayRequired).
+//
+// The catch is that 'system' only exists where the desktop's own power manager implements the
+// interface. Rather than guess from XDG_CURRENT_DESKTOP, the holder simply tries: the bus call
+// either succeeds or comes back as an error, and block() falls back to 'idle' when the launch
+// does not confirm itself. The direction of that fallback is deliberate -- an idle inhibition
+// where the narrow one was wanted merely leaves the screen on, while holding nothing at all
+// would let the machine sleep mid-turn, the one thing this plugin exists to prevent.
+//
+// No backend ever inhibits `sleep`. `--what=sleep --mode=block` tells logind to refuse suspend
+// outright, which takes away `systemctl suspend`, the power menu and lid close, so a laptop
+// would sit in a bag running hot. Plasma's battery applet spells the difference out: an `idle`
+// inhibition reads "blocking screen locking", a `sleep:idle` one reads "blocking sleep and
+// screen locking". Every deliberate suspend path keeps working under both scopes here.
+
+// Idle-scope backends, in preference order. All of them take "hold this inhibition for as long
+// as COMMAND runs", so the holder is `<backend> <flags> <backstop-command>` and releasing is
+// just terminating it.
+//
+//   systemd-inhibit        systemd (the overwhelming majority of desktop Linux)
+//   elogind-inhibit        elogind: Void, Artix, Gentoo OpenRC, Devuan, Alpine -- same CLI
+//   gnome-session-inhibit  GNOME's own session API, for GNOME setups that drive their idle
+//                          timer from gnome-session rather than from logind
+export const LINUX_INHIBIT_BACKENDS = ['systemd-inhibit', 'elogind-inhibit', 'gnome-session-inhibit'];
+
+// The suspend-only backends.
+//
+//   dbus-inhibit           our own holder (scripts/linux/inhibit-holder.mjs) speaking
+//                          org.freedesktop.PowerManagement.Inhibit, the freedesktop convention
+//                          for "do not suspend automatically". Implemented by PowerDevil, and
+//                          by XFCE, Cinnamon and MATE's power managers.
+//   gnome-session-inhibit  GNOME, which does not implement that interface, has its own session
+//                          API with the same split: flag 4 (suspend) vs flag 8 (idle).
+//
+// Preferring our own holder is what puts the session NAME on the inhibition: it calls
+// Inhibit(who, why) with our strings, so `Claude Code -- Working on Test something (c4b94408)`
+// is what Plasma's battery applet lists. `kde-inhibit --power` reaches the same interface but
+// hardcodes its arguments ("Running Script", and the wrapped command as the reason), so the
+// name cannot travel through it.
+export const LINUX_DBUS_BACKEND = 'dbus-inhibit';
+
+// Which desktops get gnome-session-inhibit instead. Everything else that has a session bus goes
+// through our holder, and a desktop with no implementation behind the interface is caught by the
+// launch failing (see the holder's exit codes) rather than by guessing here.
+export const LINUX_SESSION_API_DESKTOPS = ['GNOME'];
+
+// XDG_CURRENT_DESKTOP is a colon-separated list, most specific first, and distros prepend
+// their own name to it ("ubuntu:GNOME", "KDE"). Compared upper-cased because the registered
+// spec names are capitalized and the wild is not.
+export function desktopTokens(desktop) {
+  return String(desktop ?? '')
+    .split(':')
+    .map((token) => token.trim().toUpperCase())
+    .filter(Boolean);
+}
+
+// The suspend-only holder for this session, or null when there is nothing to hold it with (no
+// session bus to talk to, and no GNOME session API either).
+export function resolveLinuxSuspendInhibitor({ resolveBin, desktop, hasSessionBus, holderScript }) {
+  const tokens = desktopTokens(desktop);
+  if (tokens.some((token) => LINUX_SESSION_API_DESKTOPS.includes(token)) && typeof resolveBin === 'function') {
+    const path = resolveBin('gnome-session-inhibit');
+    if (path) return { name: 'gnome-session-inhibit', path, scope: 'system' };
+  }
+  if (hasSessionBus && holderScript) {
+    return { name: LINUX_DBUS_BACKEND, path: holderScript, scope: 'system' };
+  }
+  return null;
+}
+
+// Pick the first available idle-scope backend. `resolveBin(name)` is injected (a PATH lookup in
+// dispatch.mjs) so this stays pure and testable off-Linux. Returns null when none is present,
+// which the caller turns into the existing benign no-op.
+export function resolveLinuxInhibitor({ resolveBin }) {
+  if (typeof resolveBin !== 'function') return null;
+  for (const name of LINUX_INHIBIT_BACKENDS) {
+    const path = resolveBin(name);
+    if (path) return { name, path, scope: 'idle' };
+  }
+  return null;
+}
+
+// Pick the holder for one session: the suspend-only backend unless the user asked for the
+// display to stay on, the idle chain otherwise (and as the fallback when there is no
+// suspend-only backend to be had).
+export function resolveLinuxHolder({ resolveBin, desktop, keepDisplay, hasSessionBus, holderScript }) {
+  if (!keepDisplay) {
+    const narrow = resolveLinuxSuspendInhibitor({ resolveBin, desktop, hasSessionBus, holderScript });
+    if (narrow) return narrow;
+  }
+  return resolveLinuxInhibitor({ resolveBin });
+}
+
+// None of these tools can hold an inhibition without wrapping a command, so the command IS the
+// max-lifetime backstop: the inhibition lives exactly as long as this `sleep` does. That is
+// also how `max_lifetime_hours` parity is reached, since systemd-inhibit has no timeout flag.
+export function buildBackstopCommand({ maxHours }) {
+  const hours = Number(maxHours);
+  if (!Number.isFinite(hours)) throw new TypeError(`maxHours must be finite, got ${maxHours}`);
+  return ['sleep', String(Math.max(1, Math.round(hours * 3600)))];
+}
+
+// Build the detached holder invocation for bare-metal Linux. The backend name and scope travel
+// with the argv: block() verifies a 'system' launch, and `/keep-awake-status` reports which of
+// the two inhibitions is being held.
+export function buildLinuxHolderInvocation({ inhibitor, reason, maxHours, nodePath, readyFile }) {
+  const backstop = buildBackstopCommand({ maxHours });
+  const tag = { backend: inhibitor.name, scope: inhibitor.scope ?? 'idle' };
+
+  // Our own holder: `node inhibit-holder.mjs`, which makes the D-Bus call with our who/why and
+  // then holds the connection open -- the connection IS the inhibition. It takes the backstop
+  // as a duration rather than a wrapped command, since there is no command to wrap.
+  if (inhibitor.name === LINUX_DBUS_BACKEND) {
+    const args = [
+      inhibitor.path,
+      '--seconds', backstop[1],
+      '--who', LINUX_INHIBIT_WHO,
+      '--why', reason,
+    ];
+    if (readyFile) args.push('--ready-file', readyFile);
+    return { command: nodePath, args, readyFile, ...tag };
+  }
+
+  if (tag.scope === 'system') {
+    // gnome-session-inhibit flag 4, "inhibit suspending the session or computer". Its idle flag
+    // (8, below) is the one that also blanks and locks the screen; this one leaves both alone.
+    return {
+      command: inhibitor.path,
+      args: ['--app-id', LINUX_INHIBIT_WHO, '--reason', reason, '--inhibit', 'suspend', ...backstop],
+      ...tag,
+    };
+  }
+
+  if (inhibitor.name === 'gnome-session-inhibit') {
+    return {
+      command: inhibitor.path,
+      args: ['--app-id', LINUX_INHIBIT_WHO, '--reason', reason, '--inhibit', 'idle', ...backstop],
+      ...tag,
+    };
+  }
+
+  // systemd-inhibit / elogind-inhibit share this CLI surface exactly.
+  return {
+    command: inhibitor.path,
+    args: ['--what=idle', `--who=${LINUX_INHIBIT_WHO}`, `--why=${reason}`, '--mode=block', ...backstop],
+    ...tag,
+  };
+}
+
+// Parse `systemd-inhibit --list` / `elogind-inhibit --list` into rows. The columns are
+// whitespace-separated but WHO and WHY may themselves contain spaces, so anchor on the
+// unambiguous middle (UID, USER, PID -- digits, word, digits) and on the MODE terminator.
+// Header and the "N inhibitors listed." footer simply don't match and are dropped.
+export function parseInhibitList(stdout) {
+  const rows = [];
+  for (const line of String(stdout || '').split('\n')) {
+    const m = line.match(/^(.*?)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*?)\s+(block|delay)\s*$/);
+    if (!m) continue;
+    rows.push({
+      who: m[1].trim(),
+      uid: Number.parseInt(m[2], 10),
+      user: m[3],
+      pid: Number.parseInt(m[4], 10),
+      comm: m[5],
+      what: m[6],
+      why: m[7].trim(),
+      mode: m[8],
+    });
+  }
+  return rows;
+}
+
+// True if any listed inhibitor actually blocks idle right now -- the Linux analogue of the
+// Windows SYSTEM_REQUIRED probe. `what` is a colon-joined set ("sleep:idle"), so match a whole
+// element, not a substring.
+export function isIdleBlocked(rows) {
+  return (rows || []).some((r) => r.mode === 'block' && String(r.what).split(':').includes('idle'));
+}
+
+// Read a process's start time (field 22 of /proc/<pid>/stat) as the PID-reuse-safe identity,
+// mirroring what StartTime.Ticks does on Windows. Field 2 is the comm, which is parenthesized
+// and may itself contain spaces and parens -- so split only AFTER the last ')'. Returned as a
+// STRING so the identity check is exact string equality, as on Windows.
+export function parseProcStartTime(statText) {
+  if (!statText) return null;
+  const text = String(statText);
+  const close = text.lastIndexOf(')');
+  if (close < 0) return null;
+  const fields = text.slice(close + 1).trim().split(/\s+/);
+  // fields[0] is stat field 3 (state), so stat field 22 is fields[19].
+  const starttime = fields[19];
+  return /^\d+$/.test(starttime || '') ? starttime : null;
 }
 
 // Whether Windows interop is actually usable from this WSL distro. WSL registers a binfmt_misc

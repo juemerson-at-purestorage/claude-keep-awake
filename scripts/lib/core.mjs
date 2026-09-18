@@ -94,7 +94,12 @@ export const TERMINAL_TASK_STATUSES = ['completed', 'failed', 'killed'];
 // backgrounded) registered in this session. Lets hooks distinguish 'session is done' from
 // 'session is paused waiting for background work to wake it'. Empty array when nothing is in
 // flight." Entries are { id, type, status, description, command?, agent_type?, server?, tool?,
-// name? }, where `type` is a friendly label: 'shell', 'subagent', 'monitor', 'workflow'.
+// name? }, where `type` is a "friendly task-type label such as shell, subagent, monitor,
+// workflow, teammate, cloud session, or MCP task", falling back to the raw internal
+// discriminant for anything unrecognized.
+//
+// "In flight" is a statement about status only. Whether the task is the kind of work worth
+// staying awake for is a separate question, answered by isFiniteBackgroundTask below.
 //
 // A missing field (an older Claude Code that does not send it) yields [], so the release path
 // behaves exactly as it did before this signal existed.
@@ -104,6 +109,27 @@ export function inFlightBackgroundTasks(input) {
     if (!t || typeof t !== 'object') return false;
     return !TERMINAL_TASK_STATUSES.includes(String(t.status ?? '').trim().toLowerCase());
   });
+}
+
+// Task-type labels whose work ends on its own, so a Stop that finds one in flight is a session
+// paused for that work rather than a session that is done. Matched case-insensitively on the
+// whitespace-normalized label. `monitor` is deliberately absent: it is decided per entry.
+export const FINITE_TASK_TYPES = ['shell', 'subagent', 'workflow', 'teammate', 'mcp task'];
+
+const normalizeLabel = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+const hasText = (v) => typeof v === 'string' && v.trim() !== '';
+
+// Whether an in-flight task is the kind worth holding the machine awake for: one of the finite
+// kinds above, or a `monitor` that names its MCP `server` or `tool` (a Monitor tool call waiting
+// on a bounded condition). A `monitor` with neither is a websocket watch -- today, the
+// artifact live-updates subscription -- which never ends by itself. Anything else, including a
+// label this version has never seen, is not held for.
+export function isFiniteBackgroundTask(task) {
+  if (!task || typeof task !== 'object') return false;
+  const type = normalizeLabel(task.type);
+  if (FINITE_TASK_TYPES.includes(type)) return true;
+  if (type === 'monitor') return hasText(task.server) || hasText(task.tool);
+  return false;
 }
 
 // One-line, log-safe summary of in-flight tasks: "shell(running): npm test, subagent(running)".
@@ -131,10 +157,28 @@ export function summarizeBackgroundTasks(tasks, { max = 3 } = {}) {
 // ever come back to release it. An absent or unrecognized `hook_event_name` also releases,
 // preserving the previous behavior. The max-lifetime backstop stays the final ceiling, and the
 // stale-lock sweep in `block` still reaps a holder whose process died.
+//
+// Not every in-flight task is work in that sense. The in-flight filter is an allowlist of task
+// kinds with a bounded lifetime: a backgrounded shell, a subagent, a workflow, a teammate, an
+// MCP task, and a `monitor` that names the MCP server and tool it is polling. The one kind that
+// does not fit is the websocket monitor Claude Code opens to watch a published artifact for
+// live updates: it is created persistent, with no timeout, and stays `running` for the life of
+// the session, so treating it as work would hold the machine awake after every turn until the
+// max-lifetime backstop -- the exact opposite of "walking away after Claude is done does not
+// keep the machine up". It carries the same `monitor` label as a finite MCP monitor and the
+// payload exports no ambient/persistent flag, so the only thing that tells the two apart is the
+// `server`/`tool` pair, which the hook builder sets for MCP monitors and never for websocket
+// ones (verified against the 2.1.276 binary; see the test file for the observed shapes).
+// Unknown labels release rather than hold: the labels Claude Code emits today beyond the
+// documented set are housekeeping (`dream`, `auto-mode scan`) that no turn is waiting on, and
+// a hold that cannot end is the worse failure. Ignored tasks are reported alongside the
+// decision so an unexpected label shows up in the hook log instead of silently sleeping.
 export function shouldDeferRelease(input) {
-  if (!input || input.hook_event_name !== 'Stop') return { defer: false, tasks: [] };
-  const tasks = inFlightBackgroundTasks(input);
-  return { defer: tasks.length > 0, tasks };
+  if (!input || input.hook_event_name !== 'Stop') return { defer: false, tasks: [], ignored: [] };
+  const inFlight = inFlightBackgroundTasks(input);
+  const tasks = inFlight.filter(isFiniteBackgroundTask);
+  const ignored = inFlight.filter((t) => !isFiniteBackgroundTask(t));
+  return { defer: tasks.length > 0, tasks, ignored };
 }
 
 // ---------------------------------------------------------------------------

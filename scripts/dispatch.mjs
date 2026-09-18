@@ -495,11 +495,17 @@ function main() {
   // backgrounded shell or subagent keeps running past it. Hold the existing holder in that case
   // and let a later Stop (or SessionEnd) release it.
   if (action === 'unblock') {
-    const { defer, tasks } = shouldDeferRelease(input);
+    const { defer, tasks, ignored } = shouldDeferRelease(input);
     if (defer) {
       deps.store.touch(sessionId);
       deps.log(`keep-awake: holding through Stop -- ${tasks.length} background task(s) in flight: ${summarizeBackgroundTasks(tasks)}`);
       return;
+    }
+    // In-flight tasks that are not held for (a perpetual artifact watch, housekeeping, or a
+    // label this version does not know) are still named, so the hook log shows exactly what
+    // was passed over when the release turns out to have been wrong.
+    if (ignored.length > 0) {
+      deps.log(`keep-awake: releasing on Stop -- not holding for ${ignored.length} in-flight task(s): ${summarizeBackgroundTasks(ignored)}`);
     }
   }
 

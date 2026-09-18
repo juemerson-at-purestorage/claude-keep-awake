@@ -156,12 +156,22 @@ The block is held only while a turn is actively running:
   your machine sleeps normally. Nothing to do; this is automatic, so walking away after Claude
   is done does *not* keep the machine up.
 - **The turn finishes but background work is still running** — a backgrounded shell
-  (`run_in_background`), subagent, monitor or workflow — the machine **stays awake**. `Stop`
-  reports that work in `background_tasks`, so the release is deferred until a later `Stop` finds
-  nothing in flight. Without this the machine could idle-sleep in the middle of a background
-  build, and it could not recover on its own: sleeping suspends the very task whose completion
-  notification would have re-armed the holder. `SessionEnd` always releases regardless — once
-  the session is gone nothing would ever come back to do it.
+  (`run_in_background`), subagent, workflow, teammate, MCP task, or a Monitor call polling an
+  MCP tool — the machine **stays awake**. `Stop` reports that work in `background_tasks`, so
+  the release is deferred until a later `Stop` finds nothing in flight. Without this the machine
+  could idle-sleep in the middle of a background build, and it could not recover on its own:
+  sleeping suspends the very task whose completion notification would have re-armed the holder.
+  `SessionEnd` always releases regardless — once the session is gone nothing would ever come
+  back to do it.
+
+  Only work that ends on its own counts. A session that has published an artifact watches it
+  for live updates for the rest of its life, and Claude Code reports that watch as a `monitor`
+  task that is always `running`; holding for it would keep the machine up after every idle turn
+  until the max-lifetime backstop. So the deferral is an allowlist of finite task kinds, and a
+  `monitor` counts only when it names the MCP server or tool it is polling — the artifact watch
+  never does. Housekeeping tasks and labels this version does not recognize release too, and
+  the hook log names whatever was passed over (`keep-awake: releasing on Stop -- not holding
+  for …`) so a wrong call is visible rather than silent.
 - **Claude is paused mid-turn waiting for you to approve a permission prompt** — the machine
   **stays awake** while the prompt is pending. This is deliberate: Claude Code fires no hook
   at the instant you approve, and a pending permission prompt is indistinguishable from a

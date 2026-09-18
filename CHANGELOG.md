@@ -114,6 +114,19 @@ All notable changes to this project are documented here. This project adheres to
   wiring, and the assertion that the transcript is read once per holder rather than once per
   turn.
 
+### Fixed
+- **An artifact watch no longer holds the machine awake after the turn.** A session that has
+  published an artifact keeps a live-updates watch open for the rest of its life, and Claude
+  Code reports it to the `Stop` hook as a `monitor` task that is always `running`. The
+  hold-through-background-work rule treated any in-flight task as work, so every `Stop` in such
+  a session deferred the release and the holder ran to the max-lifetime backstop (eight hours
+  by default) after the last turn had ended. The deferral is now an allowlist of task kinds
+  that finish on their own -- `shell`, `subagent`, `workflow`, `teammate`, `MCP task`, and a
+  `monitor` that names its MCP `server` or `tool` -- which is the one field that separates a
+  finite Monitor call from the websocket watch (the payload exports no ambient flag).
+  Housekeeping kinds and unrecognized labels release rather than hold, and any in-flight task
+  passed over is named in the hook log.
+
 ### Changed
 - **`keep_display_on`'s config-dialog description is now platform-accurate.** It previously
   read "Also keep the monitor lit ... the screen may still dim/turn off" on every platform,

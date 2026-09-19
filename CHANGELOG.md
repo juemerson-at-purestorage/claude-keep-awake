@@ -3,6 +3,152 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Linux (bare metal) support.** `planHolder()` now returns a real holder on `linux`. By
+  default it blocks the desktop's **automatic suspend and nothing else**, so the screen still
+  dims, blanks and locks on its normal timer while Claude works. That is
+  `scripts/linux/inhibit-holder.mjs` taking an `org.freedesktop.PowerManagement.Inhibit`
+  inhibition -- the freedesktop convention for "do not suspend automatically", as opposed to
+  `org.freedesktop.ScreenSaver`, which is the one that keeps the screen lit -- or, on GNOME,
+  `gnome-session-inhibit --inhibit suspend` (flag 4). With `keep_display_on`, or with no session
+  bus to talk to, the holder is a `systemd-inhibit --what=idle --mode=block` wrapping the
+  max-lifetime backstop instead, falling back to `elogind-inhibit` (Void, Artix, Gentoo OpenRC,
+  Devuan, Alpine; identical CLI) and then `gnome-session-inhibit`; with nothing available the
+  behaviour is the previous benign no-op. No backend ever inhibits `sleep`, so `systemctl
+  suspend`, the power menu and lid close all keep working under either scope.
+
+  The inhibition is bound to the caller's bus name and released the moment it vanishes, so
+  `dbus-send`/`qdbus`/`busctl` cannot hold one -- hence a holder process whose whole job, after
+  the call, is to stay alive. It speaks the D-Bus wire protocol directly (EXTERNAL auth,
+  `Hello`, `Inhibit`) because Node ships no D-Bus binding and the plugin's one dependency is
+  `node`. Killing it is the release, exactly as with the other backends.
+
+  The desktop is not guessed at: anything with a session bus gets the suspend-only holder (the
+  interface is implemented by PowerDevil, XFCE, Cinnamon and MATE), and a desktop with nothing
+  behind it answers with an error, whereupon the holder exits and `block()` re-launches on the
+  idle inhibition. That direction is deliberate -- an idle inhibition where the narrow one was
+  wanted merely leaves the screen on, while holding nothing at all would let the machine sleep
+  mid-turn, the one thing this plugin exists to prevent.
+
+  `keep_display_on` therefore means on Linux what it already meant on Windows -- keep the screen
+  lit too -- instead of being a documented no-op. And the session name survives the narrower
+  scope: because the holder makes the call itself, it passes our own WHO and WHY, so Plasma's
+  battery applet lists `Claude Code` / `Working on Test something (c4b94408)` rather than the
+  `Running Script` / `sleep` that `kde-inhibit` would register. The holder renames its own
+  process to match, so `pgrep -af 'Claude Code'` answers the same question.
+
+  Verified live on Plasma 6.6 / Wayland: the inhibition reaches PowerDevil under our own name as
+  a `sleep` (not `idle`) inhibition -- PowerDevil's own word for "blocks sleep, not screen
+  locking" -- and disappears when the holder is killed.
+- **Linux `status` probe.** `/keep-awake-status` reports the resolved backend and which of the
+  two inhibitions it would hold, a `System sleep blocked` verdict -- parsed from `systemd-inhibit
+  --list` for an idle holder, read from PowerDevil's policy agent for a suspend-only one -- how
+  many idle inhibitors Claude currently holds, and, per worker, the scope that worker actually
+  took (they can differ: the option can change between sessions, and a narrow holder that could
+  not take hold falls back to the idle one).
+- **`tests/node/linux.test.mjs`**: argv assertions for every backend and option permutation, the
+  scope decision, absent-backend fallback, backstop arithmetic, `--list` and `/proc` parsing, and
+  a round trip of the hand-rolled D-Bus marshalling against its own decoder -- alignment being
+  the one thing that fails silently. Plus two integration tests: one launches a real
+  `systemd-inhibit` and confirms the group kill releases it (skipped without systemd/elogind),
+  and one launches the real holder against the live session bus, checking that it confirms its
+  own inhibition, renames its process, reaches PowerDevil under our name, and releases on kill
+  (skipped without a session bus, and its PowerDevil half skipped off Plasma).
+- **`tests/node/dispatch-core.test.mjs`**: the scope decision in `planHolder()`, and the
+  verify-then-fall-back path in `block()` -- including that an unverifiable holder is kept rather
+  than second-guessed, and that a replaced one is killed instead of left running under a lock
+  pointing at its replacement.
+
+- **Hold the machine awake through background work that outlives the turn.** `Stop` fires when
+  the turn ends, which is not the same thing as the session being idle: a backgrounded shell
+  (`run_in_background`), subagent, monitor or workflow keeps running past it, and the release was
+  unconditional. Measured on Plasma 6: a background shell ran for ~39s with no inhibitor held at
+  all, the machine free to idle-sleep the whole time. That failure could not self-heal either --
+  sleeping suspends the very task whose completion notification would have re-armed the holder,
+  so the session stays down until a human touches it.
+
+  Claude Code's `Stop` payload already carries the signal: `background_tasks`, documented as
+  "In-flight background work (running/pending + backgrounded) registered in this session. Lets
+  hooks distinguish 'session is done' from 'session is paused waiting for background work to wake
+  it'." `unblock` now defers when that array has a live entry, and a later `Stop` with nothing in
+  flight does the release. Statuses are `pending | running | completed | failed | killed |
+  paused`; anything unrecognized counts as in flight, so an unknown value errs toward staying
+  awake rather than sleeping mid-task.
+
+  `SessionEnd` still releases unconditionally -- the session is gone, so nothing would ever come
+  back to do it -- and an older Claude Code that omits the field releases exactly as before.
+- **`tests/node/background.test.mjs`**: the status matrix, absent/malformed payloads, the
+  `SessionEnd`-always-releases rule, and log-line sanitization (a task description cannot forge
+  a `keep-awake:` line).
+
+- **The inhibit reason now names the session, not just its id.** `systemd-inhibit --list` used
+  to read `Working on session c4b94408-3b66-4843-8d0f-a9ab78500c53`, which identifies the
+  session precisely and tells you nothing about which window to go and look at -- the only
+  question you have when two or three sessions are holding at once. It now leads with the
+  session name and carries a short id after it, reading like a git log line:
+
+  ```
+  Working on Test something (c4b94408)
+  ```
+
+  The id is shortened the way git shortens a SHA: 36 characters of a one-line status field went
+  on something nobody types out, and the first UUID segment is already enough to tell two
+  sessions apart. The full id is still on the lock file and in `/keep-awake-status`. Nothing
+  matches on this string (`status` counts our inhibitors by holder PID and `WHO`), so it is
+  cosmetic by construction.
+
+  The name comes from the `ai-title` record in the session transcript, reached via the
+  `transcript_path` both hook payloads carry. Claude Code assigns it after the first exchange,
+  so the first turn of a brand-new session has no name to show and prints exactly the string it
+  always did. The name is read lazily, only when a holder is actually about to launch, so the
+  idempotent path that every later turn takes never touches the file; and only the last 256 KB
+  of the transcript is scanned (the record sits ~21 KB from EOF in practice). Windows gets the
+  same treatment in `powercfg /requests`, and `/keep-awake-status` reports the name too.
+
+  A name is model-authored text landing in a world-readable system string, so it is flattened to
+  one line and capped at 60 characters.
+- **`tests/node/session-name.test.mjs`**: transcript parsing (last record wins, truncated tail
+  lines, decoy records), sanitization, both reason builders with and without a name, the argv
+  wiring, and the assertion that the transcript is read once per holder rather than once per
+  turn.
+
+### Fixed
+- **An artifact watch no longer holds the machine awake after the turn.** A session that has
+  published an artifact keeps a live-updates watch open for the rest of its life, and Claude
+  Code reports it to the `Stop` hook as a `monitor` task that is always `running`. The
+  hold-through-background-work rule treated any in-flight task as work, so every `Stop` in such
+  a session deferred the release and the holder ran to the max-lifetime backstop (eight hours
+  by default) after the last turn had ended. The deferral is now an allowlist of task kinds
+  that finish on their own -- `shell`, `subagent`, `workflow`, `teammate`, `MCP task`, and a
+  `monitor` that names its MCP `server` or `tool` -- which is the one field that separates a
+  finite Monitor call from the websocket watch (the payload exports no ambient flag).
+  Housekeeping kinds and unrecognized labels release rather than hold, and any in-flight task
+  passed over is named in the hook log.
+
+### Changed
+- **`keep_display_on`'s config-dialog description is now platform-accurate.** It previously
+  read "Also keep the monitor lit ... the screen may still dim/turn off" on every platform,
+  which is wrong on Linux: the idle inhibition already covers the display, so the toggle
+  changes nothing there. `README.md` already said so; only `plugin.json` -- the text users
+  actually see in `/plugin` -- was stale. Wording only; no behaviour change.
+
+### Notes
+- The inhibition is **`idle`, never `sleep`**, which is the same inhibition a media player
+  holds while playing. It blocks idle sleep and screen blanking, and leaves every deliberate
+  suspend path working: `systemctl suspend`, the power menu, and closing the lid all still
+  suspend the machine. `--what=sleep --mode=block` would take those away, leaving a laptop
+  running hot in a bag. Plasma's battery applet names the difference directly: an `idle`
+  inhibition reads "is blocking screen locking", a `sleep:idle` one reads "is blocking sleep
+  and screen locking".
+- `keep_display_on` is not a separate lever on Linux: an idle inhibition already covers
+  display-off, and on Plasma it suppresses the screen lock too. The option still tags the
+  reason string shown by `systemd-inhibit --list`.
+- PID-reuse safety uses field 22 of `/proc/<pid>/stat` as the identity, and `unblock` signals
+  the process **group**: `systemd-inhibit` runs the backstop as a child, which killing the
+  leader alone would strand.
+
 ## [1.2.0] - 2026-06-14
 
 Cross-platform release. The plugin is no longer Windows-only: a single Node dispatcher backs
